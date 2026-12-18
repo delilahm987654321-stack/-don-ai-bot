@@ -1,16 +1,24 @@
 import os
 import threading
 import asyncio
+import logging
 from flask import Flask
 from openai import OpenAI
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
 
+logging.basicConfig(level=logging.INFO)
+
 TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-OPENAI_API_KEY = os.environ["OPENAI_API_KEY"]
+GROQ_API_KEY = os.environ["GROQ_API_KEY"]
 PORT = int(os.environ.get("PORT", "10000"))
 
-client = OpenAI(api_key=OPENAI_API_KEY)
+# Groq provides an OpenAI-compatible Chat Completions endpoint.
+client = OpenAI(
+    api_key=GROQ_API_KEY,
+    base_url="https://api.groq.com/openai/v1",
+)
+
 web = Flask(__name__)
 chat_history = {}
 
@@ -27,7 +35,7 @@ def health():
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Hello! I'm Don, now connected to AI. Send me a message. Use /reset to clear chat."
+        "Hello! I'm Don. I'm online and ready to help. Send me a message. Use /reset to clear our chat."
     )
 
 async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -41,19 +49,22 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     history = chat_history.setdefault(chat_id, [])
     history.append({"role": "user", "content": update.message.text})
     history[:] = history[-12:]
+    messages = [{"role": "system", "content": SYSTEM_INSTRUCTIONS}] + history
     try:
         result = await asyncio.to_thread(
-            client.responses.create,
-            model="gpt-4.1-mini",
-            instructions=SYSTEM_INSTRUCTIONS,
-            input=history,
+            client.chat.completions.create,
+            model="openai/gpt-oss-20b",
+            messages=messages,
         )
-        answer = result.output_text or "Sorry, I couldn't produce a reply."
+        answer = result.choices[0].message.content or "Sorry, I couldn't produce a reply."
         history.append({"role": "assistant", "content": answer})
         history[:] = history[-12:]
         await update.message.reply_text(answer)
     except Exception:
-        await update.message.reply_text("I'm having trouble responding right now. Please try again shortly.")
+        logging.exception("Groq request failed")
+        await update.message.reply_text(
+            "I'm having trouble responding right now. Please try again shortly."
+        )
 
 def run_health_server():
     web.run(host="0.0.0.0", port=PORT, use_reloader=False)
@@ -64,7 +75,6 @@ async def run_telegram():
     application.add_handler(CommandHandler("reset", reset))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     await application.initialize()
-    # Replace the previous webhook delivery (e.g. Manybot) with this server's polling.
     await application.bot.delete_webhook(drop_pending_updates=True)
     await application.start()
     await application.updater.start_polling()
