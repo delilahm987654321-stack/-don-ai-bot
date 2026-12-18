@@ -1,0 +1,81 @@
+import os
+import threading
+import asyncio
+from flask import Flask
+from openai import OpenAI
+from telegram import Update
+from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
+
+TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+OPENAI_API_KEY = os.environ["OPENAI_API_KEY"]
+PORT = int(os.environ.get("PORT", "10000"))
+
+client = OpenAI(api_key=OPENAI_API_KEY)
+web = Flask(__name__)
+
+# Short-lived conversation history. It resets when the service restarts.
+chat_history = {}
+
+SYSTEM_INSTRUCTIONS = """
+You are Don, a helpful AI assistant inside Telegram.
+Help the user with ordinary questions and Instagram planning.
+Be honest about what you can and cannot do. You cannot create or register
+Instagram accounts, bypass Instagram verification, or generate working
+Instagram login credentials. You may explain legitimate account setup
+steps and help prepare profile information. Never ask users to send passwords
+or verification codes. Keep replies concise and friendly.
+"""
+
+@web.get("/")
+def health():
+    return "Don AI bot is running.", 200
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "Hello! I'm Don, now connected to an AI assistant. "
+        "Send me a message to get started. Use /reset to clear our chat."
+    )
+
+async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_history.pop(update.effective_chat.id, None)
+    await update.message.reply_text("Chat history cleared.")
+
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message or not update.message.text:
+        return
+
+    chat_id = update.effective_chat.id
+    history = chat_history.setdefault(chat_id, [])
+    history.append({"role": "user", "content": update.message.text})
+    history[:] = history[-12:]
+
+    try:
+        result = await asyncio.to_thread(
+            client.responses.create,
+            model="gpt-4.1-mini",
+            instructions=SYSTEM_INSTRUCTIONS,
+            input=history,
+        )
+        answer = result.output_text or "Sorry, I couldn't produce a reply."
+        history.append({"role": "assistant", "content": answer})
+        history[:] = history[-12:]
+        await update.message.reply_text(answer)
+    except Exception:
+        # Avoid sending secrets or internal error details into Telegram.
+        await update.message.reply_text(
+            "I'm having trouble responding right now. Please try again shortly."
+        )
+
+def run_health_server():
+    web.run(host="0.0.0.0", port=PORT, use_reloader=False)
+
+def main():
+    threading.Thread(target=run_health_server, daemon=True).start()
+    application = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("reset", reset))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    application.run_polling()
+
+if __name__ == "__main__":
+    main()
